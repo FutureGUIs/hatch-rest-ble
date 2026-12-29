@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ from .api import CommandBuilder, HatchRestClient
 from .const import (
     CONF_LINGER_SECONDS,
     CONF_POLL_INTERVAL,
+    CONF_PROGRAM_REFRESH,
     DOMAIN,
     LINGER_SECONDS,
     MAX_LINGER_SECONDS,
@@ -32,12 +34,20 @@ if TYPE_CHECKING:
     from .program_coordinator import HatchRestProgramCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+# At a long poll interval, one dropped connection would otherwise leave every
+# control unavailable for the whole interval.
+FAILED_POLL_RETRY_SECONDS = 60
 
 
 def poll_interval_seconds(options: dict) -> int:
     """Saved interval, clamped to the current bounds (older releases allowed 5s)."""
     value = options.get(CONF_POLL_INTERVAL, POLL_INTERVAL_SECONDS)
     return int(min(max(value, MIN_POLL_INTERVAL_SECONDS), MAX_POLL_INTERVAL_SECONDS))
+
+
+def program_refresh_enabled(options: dict) -> bool:
+    """Whether the program table is re-read hourly (default) or only on demand."""
+    return options.get(CONF_PROGRAM_REFRESH, True) is not False
 
 
 def linger_seconds(options: dict) -> int:
@@ -66,12 +76,46 @@ class HatchRestCoordinator(DataUpdateCoordinator[RestState]):
         self.client.set_state_listener(self._async_notified_state)
         self.program_coordinator: HatchRestProgramCoordinator | None = None
         self._last_manufacturer_data: dict[int, bytes] | None = None
+        self._state_read: asyncio.Task[None] | None = None
 
     async def _async_update_data(self) -> RestState:
         try:
             return await self.client.async_update()
         except HatchRestError as err:
-            raise UpdateFailed(str(err)) from err
+            raise UpdateFailed(str(err), retry_after=self._failed_poll_retry()) from err
+
+    def _failed_poll_retry(self) -> float | None:
+        """Retry the first failure early; after that, keep to the interval."""
+        interval = self.update_interval
+        if (
+            not self.last_update_success
+            or interval is None
+            or interval.total_seconds() <= FAILED_POLL_RETRY_SECONDS
+        ):
+            return None
+        return FAILED_POLL_RETRY_SECONDS
+
+    async def async_refresh_state(self) -> None:
+        """Read the Rest now and report a failure to whoever asked.
+
+        Repeated presses share the read in progress instead of queueing one
+        Bluetooth connection each.
+        """
+        if self._state_read is None or self._state_read.done():
+            self._state_read = self.entry.async_create_background_task(
+                self.hass, self.async_refresh(), "Read Hatch Rest state"
+            )
+        read = self._state_read
+        try:
+            await asyncio.shield(read)
+        except asyncio.CancelledError:
+            if read.cancelled():
+                raise HomeAssistantError("The Hatch Rest is unloading") from None
+            raise
+        if not self.last_update_success:
+            raise HomeAssistantError(
+                f"Could not read the Hatch Rest: {self.last_exception}"
+            )
 
     @callback
     def _async_notified_state(self, state: RestState) -> None:

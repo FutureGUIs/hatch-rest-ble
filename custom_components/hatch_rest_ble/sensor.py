@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components import bluetooth
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -16,6 +18,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import HatchRestCoordinator
 from .entity import HatchRestEntity
+
+# Reads HA's cached advertisement; no Bluetooth traffic.
+SCAN_INTERVAL = timedelta(minutes=1)
 
 
 async def async_setup_entry(
@@ -56,11 +61,7 @@ class HatchRestSignalStrength(HatchRestEntity, SensorEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         address = self.coordinator.address
-        if info := bluetooth.async_last_service_info(
-            self.hass, address, connectable=False
-        ):
-            self._attr_native_value = info.rssi
-            self._source = info.source
+        self._read_last_advertisement()
         self.async_on_remove(
             bluetooth.async_register_callback(
                 self.hass,
@@ -79,20 +80,41 @@ class HatchRestSignalStrength(HatchRestEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         """Signal strength comes from advertisements, not device feedback."""
 
+    @property
+    def should_poll(self) -> bool:
+        """Catch up on advertisements HA did not pass on.
+
+        HA skips callbacks for advertisements identical to the previous one, so
+        without this the value could be many minutes old.
+        """
+        return True
+
+    async def async_update(self) -> None:
+        self._read_last_advertisement()
+
+    @callback
+    def _read_last_advertisement(self) -> None:
+        if info := bluetooth.async_last_service_info(
+            self.hass, self.coordinator.address, connectable=False
+        ):
+            self._update_from(info)
+
+    @callback
+    def _update_from(self, info: bluetooth.BluetoothServiceInfoBleak) -> bool:
+        if info.rssi == self._attr_native_value and info.source == self._source:
+            return False
+        self._attr_native_value = info.rssi
+        self._source = info.source
+        return True
+
     @callback
     def _async_advertisement(
         self,
         service_info: bluetooth.BluetoothServiceInfoBleak,
         _change: bluetooth.BluetoothChange,
     ) -> None:
-        if (
-            service_info.rssi == self._attr_native_value
-            and service_info.source == self._source
-        ):
-            return
-        self._attr_native_value = service_info.rssi
-        self._source = service_info.source
-        self.async_write_ha_state()
+        if self._update_from(service_info):
+            self.async_write_ha_state()
 
     @callback
     def _async_unavailable(
