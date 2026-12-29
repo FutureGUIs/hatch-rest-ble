@@ -24,7 +24,7 @@ async def test_setup_and_unload(hass, config_entry, mock_client, rest_state):
     entities = er.async_entries_for_config_entry(
         er.async_get(hass), config_entry.entry_id
     )
-    assert len(entities) == 5
+    assert len(entities) == 6
     assert {entity.entity_id.split(".", 1)[0] for entity in entities} == {
         "light",
         "media_player",
@@ -34,6 +34,7 @@ async def test_setup_and_unload(hass, config_entry, mock_client, rest_state):
     assert {entity.unique_id for entity in entities} == {
         f"{ADDRESS}:light",
         f"{ADDRESS}:sound",
+        f"{ADDRESS}:refresh_state",
         f"{ADDRESS}:refresh_programs",
         f"{ADDRESS}:add_program",
         f"{ADDRESS}:rssi",
@@ -42,6 +43,7 @@ async def test_setup_and_unload(hass, config_entry, mock_client, rest_state):
     assert {entity.unique_id for entity in enabled} == {
         f"{ADDRESS}:light",
         f"{ADDRESS}:sound",
+        f"{ADDRESS}:refresh_state",
         f"{ADDRESS}:refresh_programs",
         f"{ADDRESS}:add_program",
     }

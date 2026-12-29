@@ -40,6 +40,11 @@ _Result = TypeVar("_Result")
 # Programs change rarely and a refresh is ~100 acknowledged round trips; edits
 # in HA refresh immediately and the Refresh button covers app-side edits.
 PROGRAM_REFRESH_INTERVAL = timedelta(hours=1)
+# A failed read or write leaves every program entity unavailable, so retry even
+# when hourly reads are off. The delay doubles up to an hour, because on a weak
+# link each attempt is itself a burst of Bluetooth traffic.
+PROGRAM_RETRY_INTERVAL = timedelta(minutes=5)
+PROGRAM_RETRY_MAX = timedelta(hours=1)
 # Edits to one program within this window are saved as one verified write, so
 # toggling several days or nudging a slider is one session, not one each.
 EDIT_DEBOUNCE_SECONDS = 1.0
@@ -64,18 +69,18 @@ class HatchRestProgramCoordinator(DataUpdateCoordinator[ProgramSnapshot]):
         entry: ConfigEntry,
         device: HatchRestCoordinator,
     ) -> None:
+        # Off means the table is read at startup, on Refresh programs, and
+        # around edits only: about 100 acknowledged requests fewer per hour.
+        self._refresh_interval = (
+            PROGRAM_REFRESH_INTERVAL if program_refresh_enabled(entry.options) else None
+        )
+        self._retry_interval = PROGRAM_RETRY_INTERVAL
         super().__init__(
             hass,
             _LOGGER,
             name=f"{device.device_name} programs",
             config_entry=entry,
-            # Off means the table is read at startup, on Refresh programs, and
-            # around edits only: about 100 acknowledged requests fewer per hour.
-            update_interval=(
-                PROGRAM_REFRESH_INTERVAL
-                if program_refresh_enabled(entry.options)
-                else None
-            ),
+            update_interval=self._refresh_interval,
             always_update=False,
         )
         self.entry = entry
@@ -108,9 +113,21 @@ class HatchRestProgramCoordinator(DataUpdateCoordinator[ProgramSnapshot]):
     async def _async_update_data(self) -> ProgramSnapshot:
         try:
             async with self._program_lock:
-                return await self._run_request(self.client.async_get_programs())
+                snapshot = await self._run_request(self.client.async_get_programs())
         except HatchRestError as err:
+            self._use_retry_interval()
             raise UpdateFailed(str(err)) from err
+        self._use_normal_interval()
+        return snapshot
+
+    def _use_normal_interval(self) -> None:
+        self._retry_interval = PROGRAM_RETRY_INTERVAL
+        self.update_interval = self._refresh_interval
+
+    def _use_retry_interval(self) -> None:
+        """Schedule the next read by the retry delay, then lengthen that delay."""
+        self.update_interval = self._retry_interval
+        self._retry_interval = min(self._retry_interval * 2, PROGRAM_RETRY_MAX)
 
     async def async_refresh_programs(self) -> None:
         """Refresh the full table and report failures to the button or editor."""
@@ -130,6 +147,7 @@ class HatchRestProgramCoordinator(DataUpdateCoordinator[ProgramSnapshot]):
         programs = [item for item in snapshot.programs if item.slot != slot]
         if program is not None:
             programs.append(program)
+        self._use_normal_interval()
         self.async_set_updated_data(
             replace(
                 snapshot, programs=tuple(sorted(programs, key=lambda item: item.slot))
@@ -139,6 +157,10 @@ class HatchRestProgramCoordinator(DataUpdateCoordinator[ProgramSnapshot]):
     def _write_failed(self, err: Exception) -> None:
         """Do not publish requested state after a failed or uncertain write."""
         self.async_set_update_error(UpdateFailed(str(err)))
+        if not self._closed:
+            # Read what the Rest really has instead of staying unavailable.
+            self._use_retry_interval()
+            self._schedule_refresh()
 
     async def async_save_program(
         self, program: RestProgram, *, expected: RestProgram | None

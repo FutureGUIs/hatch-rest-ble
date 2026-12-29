@@ -189,3 +189,54 @@ async def test_configured_poll_interval(
         assert coordinator.update_interval == timedelta(seconds=expected)
     finally:
         await coordinator.async_shutdown()
+
+
+@pytest.mark.parametrize(("interval", "retry"), [(300, 60), (60, None), (15, None)])
+async def test_first_failed_poll_is_retried_early_once(
+    hass, config_entry, mock_client, rest_state, interval, retry
+):
+    """One dropped connection must not cost a whole long interval."""
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, options={CONF_POLL_INTERVAL: interval}
+    )
+    coordinator = HatchRestCoordinator(hass, config_entry)
+    try:
+        await coordinator.async_refresh()
+        mock_client.async_update.side_effect = HatchRestError("out of range")
+        await coordinator.async_refresh()
+        assert coordinator.last_exception.retry_after == retry
+        # Still failing: keep to the interval, so an outage adds no traffic.
+        await coordinator.async_refresh()
+        assert coordinator.last_exception.retry_after is None
+        mock_client.async_update.side_effect = None
+        await coordinator.async_refresh()
+        mock_client.async_update.side_effect = HatchRestError("out of range")
+        await coordinator.async_refresh()
+        assert coordinator.last_exception.retry_after == retry
+    finally:
+        await coordinator.async_shutdown()
+
+
+async def test_early_retry_restores_availability(
+    hass, config_entry, mock_client, rest_state
+):
+    """HA's own timer runs the early retry, well before the 300 s interval."""
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, options={CONF_POLL_INTERVAL: 300}
+    )
+    coordinator = HatchRestCoordinator(hass, config_entry)
+    await coordinator.async_refresh()
+    remove_listener = coordinator.async_add_listener(Mock())
+    try:
+        mock_client.async_update.side_effect = [HatchRestError("lost"), rest_state]
+        await coordinator.async_refresh()
+        assert not coordinator.last_update_success
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=62))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert mock_client.async_update.await_count == 3
+        assert coordinator.last_update_success
+    finally:
+        remove_listener()
+        await coordinator.async_shutdown()

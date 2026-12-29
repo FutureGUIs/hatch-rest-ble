@@ -8,6 +8,7 @@ from habluetooth import get_manager
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_component import async_update_entity
 
 from custom_components.hatch_rest_ble.const import CONF_LINGER_SECONDS, DOMAIN
 from custom_components.hatch_rest_ble.protocol import HatchRestError
@@ -132,6 +133,28 @@ async def test_signal_strength_sensor_follows_advertisements(
     sensor = hass.data["entity_components"]["sensor"].get_entity(entry.entity_id)
     sensor._async_unavailable(make_service_info(address=ADDRESS))
     assert hass.states.get(entry.entity_id).state == STATE_UNAVAILABLE
+
+
+async def test_signal_strength_catches_up_without_bluetooth_traffic(
+    hass, config_entry, mock_client
+):
+    """HA skips callbacks for identical advertisements; its cache has the latest."""
+    config_entry.add_to_hass(hass)
+    entry = er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, f"{ADDRESS}:rssi", config_entry=config_entry
+    )
+    await _setup(hass, config_entry, mock_client)
+    advertise(rssi=-71)
+    await hass.async_block_till_done()
+    advertise(rssi=-93)
+    await hass.async_block_till_done()
+    assert hass.states.get(entry.entity_id).state == "-71"
+    reads = mock_client.async_update.await_count
+    await async_update_entity(hass, entry.entity_id)
+    assert hass.states.get(entry.entity_id).state == "-93"
+    assert mock_client.async_update.await_count == reads
+    sensor = hass.data["entity_components"]["sensor"].get_entity(entry.entity_id)
+    assert sensor.should_poll
 
 
 async def test_signal_strength_sensor_is_disabled_by_default(

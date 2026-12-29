@@ -2,14 +2,20 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.hatch_rest_ble.const import DOMAIN
+from custom_components.hatch_rest_ble.const import CONF_PROGRAM_REFRESH, DOMAIN
+from custom_components.hatch_rest_ble.program_coordinator import (
+    PROGRAM_REFRESH_INTERVAL,
+    PROGRAM_RETRY_INTERVAL,
+)
 from custom_components.hatch_rest_ble.programs import (
     ProgramConflictError,
     ProgramSnapshot,
@@ -291,3 +297,72 @@ async def test_initial_program_read_does_not_block_home_assistant_startup(
     finally:
         release.set()
         await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_failed_startup_read_is_retried_with_hourly_reads_off(
+    hass, config_entry, mock_client, program
+):
+    """Programs must not stay missing until someone presses Refresh programs."""
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, options={CONF_PROGRAM_REFRESH: False}
+    )
+    mock_client.async_get_programs.side_effect = HatchRestError("RX timed out")
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert mock_client.async_get_programs.await_count == 1
+
+    mock_client.async_get_programs.side_effect = None
+    mock_client.async_get_programs.return_value = ProgramSnapshot(programs=(program,))
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + PROGRAM_RETRY_INTERVAL + timedelta(seconds=2)
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    coordinator = config_entry.runtime_data.program_coordinator
+    assert mock_client.async_get_programs.await_count == 2
+    assert hass.states.get(entity_id(hass, "program:1")).state == "on"
+    assert coordinator.update_interval is None  # Hourly reads stay off.
+
+
+async def test_program_retries_back_off_to_an_hour(
+    hass, config_entry, mock_client, program
+):
+    coordinator = await setup_programs(hass, config_entry, mock_client, (program,))
+    mock_client.async_get_programs.side_effect = HatchRestError("RX timed out")
+    delays = []
+    for _ in range(6):
+        await coordinator.async_refresh()
+        delays.append(coordinator.update_interval.total_seconds() / 60)
+    assert delays == [5, 10, 20, 40, 60, 60]
+    mock_client.async_get_programs.side_effect = None
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == PROGRAM_REFRESH_INTERVAL
+    mock_client.async_get_programs.side_effect = HatchRestError("RX timed out")
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == PROGRAM_RETRY_INTERVAL
+
+
+async def test_failed_write_schedules_a_read_with_hourly_reads_off(
+    hass, config_entry, mock_client, program
+):
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, options={CONF_PROGRAM_REFRESH: False}
+    )
+    coordinator = await setup_programs(hass, config_entry, mock_client, (program,))
+    reads = mock_client.async_get_programs.await_count
+    mock_client.async_save_program.side_effect = HatchRestError("RX timed out")
+    with pytest.raises(HomeAssistantError, match="Could not save"):
+        await coordinator.async_save_program(
+            replace(program, name="Draft"), expected=program
+        )
+    switch_id = entity_id(hass, "program:1")
+    assert hass.states.get(switch_id).state == "unavailable"
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + PROGRAM_RETRY_INTERVAL + timedelta(seconds=2)
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert mock_client.async_get_programs.await_count == reads + 1
+    assert mock_client.async_save_program.await_count == 1  # Never replayed.
+    assert hass.states.get(switch_id).state == "on"
+    assert coordinator.update_interval is None

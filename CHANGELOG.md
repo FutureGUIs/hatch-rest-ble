@@ -1,7 +1,11 @@
 # Changelog
 
-## 0.4.0 — 2026-11-04
+## 0.4.0 — 2026-12-29
 
+- New **Refresh state** button on the Rest reads its current light, sound and power immediately instead of waiting for the next poll. It stays available while the Rest is shown as unavailable, reports why a read failed, and repeated presses share one connection.
+- At polling intervals above a minute, the first failed poll is retried after 60 seconds. Previously one dropped connection left the Rest unavailable for the whole interval, up to 5 minutes.
+- Failed program reads and writes now recover by themselves: the table is read again after 5 minutes, then at doubling delays up to an hour. With hourly program reads off, program devices previously stayed missing or unavailable until **Refresh programs** was pressed.
+- **Signal strength** updates at least every minute from what HA has already heard. HA does not pass on repeated identical advertisements, so the value could be many minutes old.
 - Each native program is now its own device under the Rest, `<Rest> program <slot>`, with entities for Enabled, repeat days (Monday–Sunday), Name, Start time, Duration, Color, Brightness, Volume, Sound and, on firmware 1.0.4.31+, Button lock. Program devices are HA child devices: they share the Rest's area, are disabled with it, and are removed with it.
 - Changes to one program within about a second are written as one verified save; entities show only device-confirmed values, and unchanged displayed values keep their exact native values.
 - New **Add program** button on the Rest creates a program in the first free slot. Deleting a program device deletes the program from the Rest first.

@@ -1,4 +1,4 @@
-"""Read the Rest's stored programs on demand."""
+"""Read the Rest's state or stored programs on demand, and add programs."""
 
 from __future__ import annotations
 
@@ -20,10 +20,30 @@ async def async_setup_entry(
     """Keep refresh available even when the last program read failed."""
     async_add_entities(
         [
+            HatchRestRefreshState(entry.runtime_data),
             HatchRestRefreshPrograms(entry.runtime_data),
             HatchRestAddProgram(entry.runtime_data),
         ]
     )
+
+
+class HatchRestRefreshState(HatchRestEntity, ButtonEntity):
+    """Read the live light, sound and power now instead of at the next poll."""
+
+    _attr_name = "Refresh state"
+    _attr_icon = "mdi:sync"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: HatchRestCoordinator) -> None:
+        super().__init__(coordinator, "refresh_state")
+
+    @property
+    def available(self) -> bool:
+        """Stay usable after a failed poll, when it is needed most."""
+        return True
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_refresh_state()
 
 
 class HatchRestRefreshPrograms(HatchRestEntity, ButtonEntity):
